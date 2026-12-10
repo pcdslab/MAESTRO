@@ -1,0 +1,20 @@
+Контекст: desktop_app/ — приложение (PyQt6 + Ollama/Qwen), запускает поиск пептидов через SpeCollate. Ранее уже был добавлен percolator_runner.py с функцией:
+
+    def run_percolator(target_pin: str, decoy_pin: str, output_dir: str, crux_bin: str = "crux") -> dict
+
+Она вызывает `crux percolator` подпроцессом, парсит реальный вывод (percolator.target.psms.txt) и возвращает summary-словарь (поля вроде total_spectra/confident_target_ids/reported_at_q_value/unique_peptides/unique_proteins/top_proteins/peptide_length, плюс available: True/False). specollate_runner.py вызывает run_percolator(...) после поиска и кладёт результат в result-JSON под ключом "fdr_analysis", который дальше уходит в Qwen на шаге result-explain.
+
+Проблема: сейчас этот summary существует только в памяти процесса на время одного запроса к LLM — он нигде не сохраняется на диск. Из-за этого невозможно потом независимо перепроверить, что именно посчиталось и что именно LLM пересказала пользователю (а именно так коллега поймал несостыковку в данных — перепроверив сырые файлы сам). Нужно сохранить и сырые результаты Percolator, и сжатый summary рядом с остальными файлами поиска.
+
+Задача:
+1. Найди в specollate_runner.py место, где вызывается run_percolator(...) и собирается result-JSON с полем "generated_files" (список путей к файлам, которые SpeCollate/приложение создаёт за один прогон — туда уже попадают target.pin/decoy.pin и т.п.).
+
+2. Сразу после успешного вызова run_percolator(...) (т.е. когда summary.get("available") is True) сохрани этот summary-словарь в JSON-файл рядом с остальным выводом прогона: `<output_dir>/fdr_summary.json` (json.dump с indent=2, ensure_ascii=False — там могут быть небуквенные символы в названиях белков). Если run_percolator вернул available: False (crux не нашёлся или упал) — всё равно сохрани этот же словарь как есть (с полями available: False и error), чтобы в fdr_summary.json было видно, что именно пошло не так, а не просто отсутствие файла.
+
+3. Добавь путь к fdr_summary.json в список generated_files в result-JSON — то есть этот файл должен находиться пользователем точно так же, как остальные generated_files, без отдельного UI или новой логики показа файлов.
+
+4. Не удаляй (и не позволяй случайно перезаписывать между прогонами без разбора) сырой вывод Percolator — файлы вроде percolator.target.psms.txt, percolator.target.peptides.txt, percolator.decoy.psms.txt и т.п. в <output_dir>. Если сейчас где-то в коде output_dir очищается перед/после прогона — убедись, что эти файлы либо сохраняются в подпапку с именем прогона (например, по timestamp или по execution_time из result-JSON), либо хотя бы не удаляются молча. Если такой логики очистки сейчас нет — ничего менять в этой части не нужно, просто не вноси её.
+
+5. Прогони приложение в dev-режиме на sample data (search_with_sample_data()), покажи мне: (a) итоговый result-JSON с путём до fdr_summary.json внутри generated_files, (b) содержимое самого fdr_summary.json, чтобы я убедился, что он реально записался и соответствует тому, что ушло в LLM на шаге result-explain.
+
+Не трогай остальную логику (роутер намерений, UploadCard, MPS-фоллбэк, PyInstaller-сборку, сам RESULT_EXPLAIN_SYSTEM_PROMPT) — только сохранение файла и добавление пути в generated_files.

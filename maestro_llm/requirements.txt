@@ -1,0 +1,26 @@
+# Exact versions the app is currently developed and tested with (Python 3.12, macOS).
+# Install: pip install -r requirements.txt
+# Looser ranges live in pyproject.toml.
+
+PyQt6==6.11.0
+ollama==0.6.2
+torch==2.8.0
+numpy==2.2.6
+pandas==2.2.3
+matplotlib==3.10.3
+tqdm==4.67.1
+
+# Search engines (CC BY-NC-ND 4.0, not OSI open-source - see README/licensing notes)
+specollate==1.1.1
+# ProteoRift 1.2.3 is vendored in src/proteorift/ (CC BY-NC-ND 4.0); these are its direct deps
+scikit-learn==1.6.1
+huggingface-hub==0.33.4
+progressbar2==4.6.0
+# CA bundle for the app's HTTPS downloads (Crux, private Ollama)
+certifi==2026.11.20
+
+# Building the .app: use requirements-lock-macos-arm64.txt (every package pinned).
+
+# Not pip-installable, handled at runtime by the app itself:
+# - Ollama server: the user's own `ollama` (>= 0.9.0), else a pinned copy downloaded on first run
+# - Crux 4.3.2 (x86_64, via Rosetta on Apple Silicon): downloaded by crux_manager.py, or CRUX_BIN
