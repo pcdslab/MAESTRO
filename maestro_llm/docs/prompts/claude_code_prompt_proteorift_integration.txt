@@ -1,0 +1,70 @@
+Контекст (см. приложенный 2026-10-04_project-documentation.md для полной картины): desktop_app/ — PyQt6-приложение с локальной LLM (Qwen 2.5 14B через Ollama). Сейчас router.py классифицирует сообщение пользователя бинарно (нужен поиск / не нужен) через wants_specollate() в router.py, и единственный поисковый движок — SpeCollate (specollate_runner.py). Результат поиска (target.pin/decoy.pin) всегда прогоняется через percolator_runner.py (вызывает crux percolator), который добавляет в result-JSON ключ "fdr_analysis" с настоящими q-value. Это единственное место, где считается достоверность, и оно уже написано универсально — ничего в нём не привязано к SpeCollate конкретно, оно просто читает два .pin файла.
+
+Нужно добавить вторую модель — ProteoRift (https://huggingface.co/SaeedLab/ProteoRift, репозиторий github.com/pcdslab/ProteoRift), чтобы router мог направлять пользователя либо в SpeCollate, либо в ProteoRift, в зависимости от того, что имел в виду пользователь.
+
+Что я проверил сам про ProteoRift (чтобы ты не тратил время на повторное исследование, но проверь актуальность версий перед использованием):
+- Пакет реально есть на PyPI: `pip install proteorift` (текущая версия на момент проверки — 1.2.2, лицензия CC-BY-NC-ND 4.0, некоммерческое академическое использование — как и у вас с SpeCollate, подходит для лабораторного задания).
+- Python API (аналогичен SpeCollateSearch по форме):
+
+```python
+from proteorift import ProteoRiftSearch
+
+searcher = ProteoRiftSearch(
+    precursor_tolerance=10,
+    precursor_tolerance_type="ppm",
+    charge=3,
+    length_filter=True,
+    device="cuda",  # или "cpu", "auto" — см. задачу про MPS ниже
+)
+
+results = searcher.search(
+    mgf_dir="path/to/spectra",      # директория с .mgf, как и у SpeCollate
+    peptide_db="path/to/database",  # директория с .fasta, как и у SpeCollate
+    output_dir="./results",
+)
+# results["output_dir"]
+
+# для тестовых данных:
+searcher.search_with_sample_data()
+```
+
+- Есть также CLI: `proteorift search-sample --output-dir ...`, `proteorift search --mgf-dir ... --peptide-db ... --tolerance 10 --charge 3`, и отдельная команда `proteorift download-models` — похоже, веса модели не ставятся автоматически при pip install, их нужно либо явно скачать этой командой, либо они качаются лениво при первом search() (это не до конца ясно из документации — нужно проверить эмпирически, см. задачу 3 ниже).
+- Выход — **ровно то же самое**, что у SpeCollate: Percolator-совместимые target.pin/decoy.pin в output_dir. Это значит percolator_runner.py трогать НЕ нужно вообще — он уже принимает путь к любым двум .pin файлам и ничего не знает про то, кто их сгенерировал.
+- Заявленная поддержка ОС (у PyPI-пакета, не у GitHub-репозитория с conda/config.ini — это другой, более тяжёлый путь установки "из исходников", он вам не нужен): "Linux, macOS, or Windows". GPU: "12GB+ VRAM recommended (CPU also supported)". Но нигде явно не упоминается "mps" как строка для device — только "cuda"/"cpu"/"auto". Это неизвестность, которую нужно проверить на месте (задача 2).
+- Метод отличается от SpeCollate: ProteoRift — это attention-based multitask модель, которая предсказывает свойства пептида (длина, missed cleavages, модификации) и за счёт этого сужает пространство поиска перед финальным сопоставлением — не k-NN по эмбеддингам, как SpeCollate. Для твоего приложения это не важно технически (API одинаковый), но если router или LLM будут объяснять пользователю разницу — стоит иметь это в виду.
+
+Задача 1 — обновить роутер с двух интентов до трёх:
+1. В router.py замени wants_specollate(user_message, history) -> bool на функцию вида classify_search_intent(user_message, history) -> Literal["chat", "specollate", "proteorift"] (или похожее имя — посмотри, как сейчас вызывается результат в main.py, и назови так, чтобы не плодить несовместимость). Сохрани логику с HISTORY_WINDOW = 6.
+2. В ollama_client.py обнови ROUTER_SYSTEM_PROMPT: вместо "ответь YES или NO" — классификатор на три категории с единственным словом в ответе (например CHAT / SPECOLLATE / PROTEORIFT). Дай модели короткое, конкретное объяснение разницы между двумя движками (SpeCollate — быстрый k-NN поиск по эмбеддингам; ProteoRift — предсказание свойств пептида с сужением пространства поиска), чтобы она могла разумно выбирать, если пользователь не называет инструмент по имени явно. Если пользователь явно называет один из двух — должен побеждать явный выбор, а не эвристика модели.
+3. В main.py (_on_router_result или где сейчас ветвление по bool) — обнови под три варианта. Сохрани в self.context, например self.context["pending_engine"] = "specollate" | "proteorift", перед показом UploadCard.
+
+Задача 2 — проверить, поддерживает ли ProteoRift Apple Silicon (MPS), прежде чем писать раннер вслепую:
+1. Поставь пакет (pip install proteorift) в то же окружение, где работает specollate.
+2. Посмотри исходники установленного пакета (site-packages/proteorift) — как обрабатывается параметр device: это просто передаётся в torch.device(device) напрямую (тогда строка "mps" скорее всего сработает, т.к. torch её поддерживает), или код сам проверяет device == "cuda" и иначе откатывается на CPU, игнорируя Apple GPU?
+3. Если "mps" не поддерживается напрямую — всё равно используй tорch-detection по аналогии с specollate_runner.pick_device() (mps → cuda → cpu) и, по аналогии с specollate_runner._run_with_mps_fallback, оберни вызов search() в try/except на случай MPS buffer size ошибки с откатом на CPU — это уже проверенный рабочий паттерн в этом же проекте, нет смысла изобретать заново.
+4. Если device="auto" в библиотеке не распознаёт MPS вообще (вероятно) — не используй "auto", явно передавай результат pick_device()-подобной функции.
+
+Задача 3 — выяснить про веса модели:
+1. Проверь эмпирически: вызов ProteoRiftSearch().search_with_sample_data() без предварительного proteorift download-models — скачивает ли он веса сам при первом запуске, или падает с ошибкой "модель не найдена"?
+2. Если скачивание не автоматическое — добавь аналогичный шаг в setup_window.py (SetupWorker.run()), по образцу того, как уже сделано для Ollama (pull_model_with_progress) и Crux (crux_manager.ensure_crux) — то есть download-models должен запускаться один раз при первом запуске приложения, с видимым прогрессом или хотя бы со статусом в SetupWindow, а не молча внутри первого поиска пользователя. Сбой здесь не должен блокировать запуск всего приложения (как уже сделано для Crux) — просто сообщить статус, а сам поиск через ProteoRift потом явно скажет пользователю, что модель не готова.
+
+Задача 4 — написать proteorift_runner.py, по структуре зеркально specollate_runner.py:
+1. Публичные функции: run_proteorift(mgf_path, fasta_path) -> dict и run_proteorift_sample() -> dict, с той же общей формой результата, что и у run_specollate/run_specollate_sample (success/device/execution_time/output_dir/generated_files), плюс "fdr_analysis", получаемый ТЕМ ЖЕ самым вызовом percolator_runner.run_percolator(target_pin, decoy_pin, output_dir) — не переписывай и не дублируй эту логику.
+2. Повтори нужные защитные паттерны из specollate_runner.py: _stage_single_file (если ProteoRift тоже ищет файлы в папке, а не принимает путь к одному файлу — проверь это по документации пакета, там написано mgf_dir/peptide_db как директории, значит, видимо, да, нужна такая же стадия копирования в изолированную temp-папку), try/finally на удаление временных файлов, generated_files по фильтру st_mtime >= start_time (чтобы не путать с файлами от прошлых прогонов SpeCollate в той же папке, если вывод попадает в общую директорию).
+3. run_proteorift должен вызываться только если ProteoRiftSearch и его зависимости реально установлены — если импорт proteorift падает (ImportError), вернуть {"success": False, "error": "..."} понятным для LLM образом, а не уронить всё приложение.
+
+Задача 5 — связать UploadCard с выбором движка:
+1. UploadCard уже не привязана жёстко к SpeCollate (два файла: .fasta и .mgf — у ProteoRift такой же набор входов: mgf_dir и peptide_db-директория с фаста). Отдельный виджет не нужен — просто убедись, что main.py, когда получает сигналы run_requested(mgf, fasta) / sample_requested() от уже показанной UploadCard, смотрит на self.context["pending_engine"] и вызывает CallableWorker(run_captured, self.log_stream, run_proteorift, ...) вместо run_specollate, когда движок — proteorift (и аналогично для sample-варианта).
+2. Проверь, не стоит ли добавить на саму UploadCard короткую подпись/заголовок с названием выбранного движка ("Поиск через ProteoRift" / "Поиск через SpeCollate"), чтобы пользователь видел, куда его направили — это мелкое UI-улучшение, сделай его, если не потребует много правок виджета.
+
+Задача 6 — зависимости и сборка (без обязательного исполнения, просто подготовь):
+1. Если в проекте есть requirements.txt / pyproject.toml / environment.yml — добавь туда proteorift.
+2. В ProteomicsAssistant.spec добавь --collect-all proteorift в список (по аналогии с --collect-all specollate --collect-all torch ...), не удаляя существующие.
+3. НЕ пытайся прямо сейчас решать вопрос вшивания весов ProteoRift в .app (аналогично resources/ollama_bin) — просто добавь явную пометку в разделе "известные ограничения" (или где у вас такой список), что веса ProteoRift при первой сборке .app пользователю нужно будет скачивать через интернет, как сейчас и с моделью Qwen.
+
+Задача 7 — проверка:
+1. Прогони в dev-режиме (python3 -u main.py) sample-data сценарий для ProteoRift (через run_proteorift_sample() напрямую в Python, без GUI, по аналогии с тем как тестировался run_specollate_sample() раньше) и покажи мне итоговый dict с ключом fdr_analysis.
+2. Убедись, что обычный чат и SpeCollate-флоу по-прежнему работают как раньше (router должен по-прежнему уметь сказать "не нужен поиск вообще").
+3. Коротко напиши мне, что узнал на шагах 2 и 3 (MPS-поддержка, автоскачивание весов) — это открытые вопросы, ответы на которые мне не известны заранее.
+
+Не трогай specollate_runner.py, specollate_patch.py, crux_manager.py и percolator_runner.py — они должны остаться как есть и переиспользоваться без изменений.

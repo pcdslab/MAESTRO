@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "proteomics-assistant"
+version = "0.1.0"
+description = "Local desktop assistant for peptide-spectrum search (SpeCollate, ProteoRift), Percolator FDR, and LLM-explained results."
+requires-python = ">=3.10"
+# license: not chosen yet (PyQt6 is GPL v3 - see licensing discussion before publishing)
+dependencies = [
+    "PyQt6>=6.6,<7",
+    "ollama>=0.6,<1",
+    "torch>=2.4",
+    "numpy>=2.0,<3",
+    "pandas>=2.2,<3",
+    "matplotlib>=3.8,<4",
+    "tqdm>=4.66",
+    "specollate>=1.1.1,<1.2",
+    # ProteoRift 1.2.3 itself is vendored in src/proteorift/; these are its direct deps
+    "scikit-learn>=1.6,<2",
+    "huggingface-hub>=0.19,<1",
+    "progressbar2>=4.6,<5",
+    "certifi",
+]
+
+[project.optional-dependencies]
+build = ["pyinstaller>=6.10"]
+
+[project.scripts]
+proteomics-assistant = "proteomics_assistant.app_launcher:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["proteomics_assistant*", "proteorift*"]
