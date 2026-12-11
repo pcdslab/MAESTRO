@@ -1,9 +1,5 @@
 # MAESTRO
 
-[![Download for macOS](https://img.shields.io/badge/Download_for_macOS-0078D4?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/KarimSmash-Charka/MAESTRO/releases/download/v0.1.0-llm/ProteomicsAssistant.zip)
-
-
-
 An interconnected set of open source machine-learning models for large-scale mass spectrometry based omics analysis.
 
 ## Windows
