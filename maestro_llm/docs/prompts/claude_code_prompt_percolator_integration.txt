@@ -1,0 +1,38 @@
+Контекст: desktop_app/ — приложение (PyQt6 + Ollama/Qwen), которое запускает поиск пептидов через SpeCollate. Структура:
+- specollate_runner.py — детерминированно запускает SpeCollateSearch, единственное место, где реально идёт поиск, пишет target.pin/decoy.pin
+- ollama_client.py — обёртка над ollama.chat(), системные промпты для chat/router/result-explain
+- main.py — MainWindow, чат и роутинг
+
+Ранее был добавлен файл pin_analysis.py, который сам (без Percolator) делал target-decoy competition по колонке SNAP и считал "свой" q-value — это было временным решением, построенным только на одной фиче (SNAP), без учёта остальных колонок PIN-файла (deltCn, deltLCn, dM/absdM, charge-state, enzInt, PepLen). Это НЕ то же самое, что настоящий Percolator, и числа из pin_analysis.py нельзя считать достоверной оценкой FDR — авторы SpeCollate в своей документации явно требуют считать FDR через Crux:
+
+    crux percolator target.pin decoy.pin --list-of-files T --overwrite T
+
+Percolator — это полу-supervised SVM, который обучается на всех фичах PIN-файла сразу и строит свой комбинированный discriminant score, после чего считает q-value по этому новому score через target-decoy competition. Это принципиально другой и единственно правильный для этой области расчёт.
+
+Задача 1 — убрать старое решение:
+1. Найди все места, где импортируется или вызывается pin_analysis.py (в specollate_runner.py и/или ollama_client.py — где именно, зависит от того, был ли он уже реально встроен; если нигде не вызывается, просто удали файл).
+2. Удали файл desktop_app/pin_analysis.py и все импорты/вызовы analyze(), PIN_GLOSSARY, RESULT_EXPLAIN_SYSTEM_PROMPT из него. Если в result-JSON был ключ "pin_analysis" — убери его сборку (он будет заменён на новый ключ в задаче 2).
+
+Задача 2 — встроить настоящий Percolator через Crux:
+1. Создай новый файл desktop_app/percolator_runner.py с публичным интерфейсом:
+
+    def run_percolator(target_pin: str, decoy_pin: str, output_dir: str, crux_bin: str = "crux") -> dict
+
+   Функция должна:
+   - Вызвать подпроцессом: `<crux_bin> percolator <target_pin> <decoy_pin> --list-of-files T --overwrite T --output-dir <output_dir>` (crux_bin — путь к бинарнику, по умолчанию ищет "crux" в PATH; дай возможность переопределить путь, т.к. для packaged-версии бинарник нужно будет вшивать как ресурс по аналогии с resources/ollama_bin/ollama, который уже используется в этом проекте — сделай это настраиваемым, не хардкодь путь).
+   - Если бинарник не найден или процесс завершился с ошибкой (ненулевой код выхода, или исключение FileNotFoundError при запуске subprocess) — НЕ ронять всё приложение; вернуть dict с полем {"available": False, "error": "<текст причины>"} и ничего больше не парсить.
+   - При успехе — прочитать результат из output_dir/percolator.target.psms.txt (tab-delimited, парсить по заголовку, а не по фиксированным номерам колонок — там как минимум PSMId, score, q-value, posterior_error_prob, peptide, proteinIds).
+   - Посчитать из распарсенного файла summary: количество PSM с q-value <= 0.01 / 0.05 / 0.10, уникальные пептиды и уникальные белки среди PSM с q-value <= 0.01 (если там 0 — взять следующий по мягкости порог, который даёт хотя бы один результат, и явно указать это в summary), топ-15 белков по числу PSM, распределение длины пептидов среди прошедших порог. Структуру summary сделай похожей на то, что было в старом pin_analysis.py (total_spectra/confident_target_ids/reported_at_q_value/unique_peptides/unique_proteins/top_proteins/peptide_length), но замени источник чисел на реальные q-value из percolator.target.psms.txt, а не на самодельный расчёт.
+   - Добавь {"available": True} в успешный summary, чтобы вызывающий код мог отличить "посчитали нормально" от "percolator недоступен".
+
+2. Добавь константы (аналогично старым PIN_GLOSSARY/RESULT_EXPLAIN_SYSTEM_PROMPT, но перепиши текст под Percolator):
+   - PERCOLATOR_GLOSSARY — короткое объяснение, что q-value теперь берётся из настоящего Percolator (SVM на всех фичах PIN-файла), а не из сырого score одной модели.
+   - RESULT_EXPLAIN_SYSTEM_PROMPT — системный промпт для шага объяснения результата пользователю. Явные правила: использовать только числа из summary; никогда не путать общее число PSM-строк с числом подтверждённых идентификаций; если summary["available"] == False — сказать пользователю прямо, что точная оценка надёжности сейчас недоступна (Percolator не запустился), и не подменять это никакими другими цифрами; если confident-count равен 0 при самом строгом пороге — сказать это прямо и назвать, при каком более мягком пороге что-то нашлось, не выдавая это за равноценный результат.
+
+3. В specollate_runner.py: после того, как SpeCollateSearch завершил поиск и записал target.pin/decoy.pin, вызови run_percolator(...) с путями к этим файлам и к out_pin_dir (или отдельной подпапке внутри него). Слей результат в тот же result-JSON под ключом "fdr_analysis" (не трогая существующие поля success/device/execution_time/output_dir/generated_files). Если поиск завершился неуспешно (success: false) или файлов нет — run_percolator не вызывать.
+
+4. В ollama_client.py замени системный промпт шага result-explain на новый RESULT_EXPLAIN_SYSTEM_PROMPT + PERCOLATOR_GLOSSARY из percolator_runner.py (статичные константы, не пересобирать на каждый вызов).
+
+5. Прогони приложение в dev-режиме (python3 main.py) на sample data (search_with_sample_data()), покажи итоговый JSON с ключом "fdr_analysis", который реально уйдёт в LLM — я должен увидеть, что там настоящие percolator q-value, а не старые числа из pin_analysis.py. Если crux не установлен в этой среде — явно покажи, что код корректно возвращает {"available": False, ...} вместо падения.
+
+Не трогай остальную логику (роутер намерений, UploadCard, MPS-фоллбэк, PyInstaller-сборку) — только эти конкретные точки.
